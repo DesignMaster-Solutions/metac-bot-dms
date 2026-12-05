@@ -2,16 +2,36 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 PLIST="$HOME/Library/LaunchAgents/com.designmastersolutions.metac-bot.plist"
+
+python_ok() {
+  [[ -n "${1:-}" && -x "${1:-}" ]] && "$1" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null
+}
+
+PY=""
+for candidate in \
+  "$ROOT/.venv/bin/python" \
+  "/opt/homebrew/bin/python3" \
+  "/usr/local/bin/python3" \
+  "$(command -v python3 2>/dev/null || true)" \
+  "/usr/bin/python3"; do
+  if python_ok "$candidate"; then
+    PY="$candidate"
+    break
+  fi
+done
+
+[[ -n "$PY" ]] || { echo "No Python 3.11+ interpreter found"; exit 1; }
+[[ -f "$ROOT/run_launchd.sh" ]] || { echo "Missing run_launchd.sh"; exit 1; }
+
 if [[ "${1:-}" != "--print" ]]; then
   [[ -f "$HOME/.config/clauditor/metaculus_token" ]] || { echo "Missing human-provided Metaculus token; nothing installed"; exit 1; }
-  [[ -x "$ROOT/.venv/bin/python" ]] || { echo "Create .venv first"; exit 1; }
 fi
-"$ROOT/.venv/bin/python" - "$ROOT" "$PLIST" "${1:-}" <<'PY'
+"$PY" - "$ROOT" "$PLIST" "${1:-}" <<'PY'
 import os, pathlib, plistlib, sys
 root, target, mode = sys.argv[1:]
 data = {
     'Label': 'com.designmastersolutions.metac-bot',
-    'ProgramArguments': [root+'/.venv/bin/python', root+'/metac_bot.py'],
+    'ProgramArguments': ['/bin/bash', root+'/run_launchd.sh'],
     'WorkingDirectory': root,
     'StartInterval': 1200,
     'EnvironmentVariables': {'PATH': os.environ['PATH'], 'HOME': str(pathlib.Path.home()),

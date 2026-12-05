@@ -675,3 +675,55 @@ def test_codex_round_falls_back_to_claude_and_says_so(tmp_path, monkeypatch):
     assert "3/3" in text
     assert "Round 1 (claude, after codex failed)" in text
     assert "Round 2 (claude):" in text
+
+
+def test_install_launchd_survives_missing_venv(tmp_path):
+    """Real outage 2026-11-20..27 and 2026-12-05: .venv vanished and launchd exited 78."""
+    import plistlib
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parent.parent
+    shutil.copy2(repo / "install_launchd.sh", tmp_path / "install_launchd.sh")
+    runner = repo / "run_launchd.sh"
+    if runner.exists():
+        shutil.copy2(runner, tmp_path / "run_launchd.sh")
+    (tmp_path / "metac_bot.py").write_text(
+        "import sys; print('RAN_OK', sys.version_info >= (3, 11), sys.argv[1:])\n"
+    )
+
+    # Without .venv, install_launchd.sh --print must succeed and not point into .venv
+    res = subprocess.run(
+        ["/bin/bash", str(tmp_path / "install_launchd.sh"), "--print"],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    plist = plistlib.loads(res.stdout.encode())
+    prog = plist["ProgramArguments"]
+    assert all(".venv" not in arg for arg in prog), prog
+
+    # Executing the scheduled ProgramArguments with no .venv must run metac_bot.py
+    run1 = subprocess.run(
+        [*prog, "--probe"],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+    )
+    assert run1.returncode == 0, run1.stderr
+    assert "RAN_OK True ['--probe']" in run1.stdout
+
+    # Even a broken .venv/bin/python symlink must fall back to system Python 3.11+
+    venv_bin = tmp_path / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    (venv_bin / "python").symlink_to(tmp_path / "nonexistent-python")
+    run2 = subprocess.run(
+        [*prog, "--broken-venv"],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+    )
+    assert run2.returncode == 0, run2.stderr
+    assert "RAN_OK True ['--broken-venv']" in run2.stdout
+
