@@ -443,7 +443,26 @@ class APIClient:
                     raise
                 time.sleep(int(error.headers.get("Retry-After") or 30 * (attempt + 1)))
 
-    def posts(self, tournaments=TOURNAMENTS):
+    def _list_page(self, params, tournament):
+        """Validate a whole page before merging its questions into the schedule."""
+        page = self.request("/posts/?" + params)
+        if not isinstance(page, dict) or not isinstance(page.get("results"), list):
+            raise ValueError("invalid results list")
+        items = []
+        for post in page["results"]:
+            if not isinstance(post, dict) or not isinstance(post.get("id"), int):
+                raise ValueError("invalid post ID")
+            for q in questions_of(post):
+                if not isinstance(q, dict) or not isinstance(q.get("id"), int):
+                    raise ValueError("invalid question ID")
+                # A group can contain upcoming or resolved subquestions.
+                if post.get("question") or q.get("status") == "open":
+                    items.append({**post, "question": q, "tournament": tournament})
+        # The API keeps returning "next" on empty pages.
+        return items, bool(page["results"] and page.get("next"))
+
+    def posts(self, tournaments=TOURNAMENTS, *, failures=None):
+        """Strict by default. The scheduler can collect failed pages and use the rest."""
         found = {}
         for tournament in tournaments:
             offset = 0
@@ -458,14 +477,20 @@ class APIClient:
                         "offset": offset,
                     }
                 )
-                page = self.request("/posts/?" + params)
-                for post in page["results"]:
-                    for q in questions_of(post):
-                        # A group post stays open while its other subquestions are upcoming or resolved.
-                        if post.get("question") or q.get("status") == "open":
-                            found[q["id"]] = {**post, "question": q, "tournament": tournament}
-                # The API keeps returning "next" on empty pages.
-                if not page["results"] or not page.get("next"):
+                try:
+                    items, more = self._list_page(params, tournament)
+                except (OSError, ValueError) as error:
+                    # HTTPError (including 403), URLError, socket timeout or invalid JSON.
+                    if failures is None:
+                        raise
+                    failures.append(f"{tournament} offset={offset}: {type(error).__name__}: {error}")
+                    break
+                for item in items:
+                    qid = item["question"]["id"]
+                    # Single-forecast rules win when a question appears in both lists.
+                    if qid not in found or tournament not in REFRESHABLE:
+                        found[qid] = item
+                if not more:
                     break
                 offset += 100
         return sorted(
@@ -479,10 +504,15 @@ def questions_of(post):
     if post.get("question"):
         return [post["question"]]
     group = post.get("group_of_questions") or {}
+    if not isinstance(group, dict):
+        raise ValueError("invalid question group")
+    questions = group.get("questions", [])
+    if not isinstance(questions, list) or any(not isinstance(q, dict) for q in questions):
+        raise ValueError("invalid group members")
     shared = {k: group.get(k) for k in ("description", "resolution_criteria", "fine_print")}
     return [
         {**q, **{k: q.get(k) or v for k, v in shared.items()}}
-        for q in group.get("questions", [])
+        for q in questions
     ]
 
 
@@ -782,6 +812,7 @@ async def run(args):
         except BlockingIOError:
             print("SKIP: another run holds the lock")
             return 0
+        listing_failures = []
         if args.dry_run:
             data = json.loads(Path(args.fixture).read_text())
             if data.get("fixture_only") is not True:
@@ -795,10 +826,16 @@ async def run(args):
             if TOKEN_PATH.stat().st_mode & 0o077:
                 raise ValueError("Token file must have mode 600")
             client = APIClient(TOKEN_PATH.read_text().strip())
-            posts = await asyncio.to_thread(client.posts, args.tournament or TOURNAMENTS)
+            posts = await asyncio.to_thread(
+                client.posts, args.tournament or TOURNAMENTS, failures=listing_failures
+            )
+            for failure in listing_failures:
+                print(f"LIST {failure}", flush=True)
             if args.post_id:
                 posts = [p for p in posts if p["id"] in args.post_id]
         if not posts:
+            if listing_failures:
+                return 1
             print("No open questions")
             return 0
         auth_errors = subscription_preflight()
@@ -827,7 +864,7 @@ async def run(args):
             else:
                 counts[result] += 1
         print("SUMMARY " + json.dumps(counts), flush=True)
-        return int(counts["failed"] > 0)
+        return int(bool(listing_failures) or counts["failed"] > 0)
 
 
 def main():

@@ -506,6 +506,101 @@ def test_get_retries_429_but_post_never(monkeypatch):
     assert calls == ["POST"]
 
 
+@pytest.mark.parametrize("failure", ["timeout", "403", "invalid", "broken", "group", "none", "empty", "all"])
+def test_tournament_listing_isolation(failure, tmp_path, monkeypatch, capsys):
+    """Run the real scheduler twice with synthetic listings, models and writes."""
+    import asyncio
+    from types import SimpleNamespace
+    from urllib.parse import parse_qs, urlsplit
+    import metac_bot as bot
+
+    token = tmp_path / "token"
+    token.write_text("fixture")
+    token.chmod(0o600)
+    monkeypatch.setattr(bot, "TOKEN_PATH", token)
+    monkeypatch.setattr(bot, "subscription_preflight", lambda: {})
+    args = SimpleNamespace(
+        dry_run=False, state_dir=tmp_path, tournament=None, post_id=None,
+        concurrency=3, timeout=10, asknews_free_token_file=None,
+    )
+    posts = {
+        n: dict(
+            id=n,
+            question=q(id=n + 100, status="open", scheduled_close_time=f"2099-01-0{n}T00:00:00Z"),
+        )
+        for n in (1, 2, 3)
+    }
+    writes, listed, rounds = [], [], []
+
+    async def model(*args):
+        rounds.append(1)
+        return response(probability_yes=0.5)
+
+    def request(self, path, payload=None):
+        if payload is not None:
+            writes.append((path, payload))
+            return {"id": 1}
+        if not path.startswith("/posts/?"):
+            return posts[int(path.split("/")[2])]
+        params = parse_qs(urlsplit(path).query)
+        slug, offset = params["tournaments"][0], int(params["offset"][0])
+        listed.append((slug, offset))
+        index = bot.TOURNAMENTS.index(slug)
+        if failure == "all" or (failure == "empty" and index == 1):
+            raise TimeoutError("fixture")
+        if failure == "empty":
+            return {"results": []}
+        if offset:
+            assert index == 1 and offset == 100
+            if failure == "timeout":
+                raise TimeoutError("fixture")
+            if failure == "403":
+                raise bot.urllib.error.HTTPError(path, 403, "Forbidden", {}, None)
+            if failure == "group":
+                return {"results": [{"id": 9, "group_of_questions": {"questions": [None]}}]}
+            if failure == "broken":
+                return {"results": [{"id": 9, "question": {"status": "open"}}]}
+            if failure == "invalid":
+                return {"results": None}
+            return {"results": []}
+        # Same question in two tournaments. The first page must survive a bad second page.
+        items = [[posts[3]], [posts[3], posts[2]], [posts[1]]][index]
+        return {"results": items, "next": index == 1}
+
+    monkeypatch.setattr(bot.APIClient, "request", request)
+    monkeypatch.setattr(bot, "run_cli", model)
+    for _ in range(2):
+        listed.clear()
+        assert asyncio.run(bot.run(args)) == int(failure != "none")
+        output = capsys.readouterr().out
+        assert [slug for slug, offset in listed if not offset] == list(bot.TOURNAMENTS)
+        if failure != "none":
+            offset = 0 if failure in ("empty", "all") else 100
+            assert f"LIST fall-futureeval-2026 offset={offset}:" in output
+            assert "No open questions" not in output
+        if failure == "403":
+            assert "403" in output
+    if failure in ("empty", "all"):
+        assert not writes and not rounds
+    else:
+        assert len(rounds) == 9
+        assert sorted(body["on_post"] for path, body in writes if path == "/comments/create/") == [1, 2, 3]
+        assert sorted(body[0]["question"] for path, body in writes if path == "/questions/forecast/") == [101, 102, 103]
+
+
+def test_overlapping_lists_keep_single_forecast_policy(monkeypatch):
+    import metac_bot as bot
+
+    def request(self, path, payload=None):
+        return {"results": [{"id": 7, "question": {"id": 17}}]}
+
+    monkeypatch.setattr(bot.APIClient, "request", request)
+    client = bot.APIClient("fixture")
+    for order in [("minibench", "market-pulse-26q4"), ("market-pulse-26q4", "minibench")]:
+        (post,) = client.posts(order)
+        assert post["tournament"] == "minibench"
+
+
 def test_posts_stops_on_empty_page_even_with_next(monkeypatch):
     import metac_bot as bot
 

@@ -10,6 +10,12 @@ Primary source: [Metaculus forecast serializers](https://github.com/Metaculus/me
 
 [Comment service](https://github.com/Metaculus/metaculus/blob/main/comments/services/common.py) accepts a private comment before a forecast. `included_forecast=true` attaches the latest forecast if one exists, otherwise none. Our comment carries the aggregate and each rationale itself; sending it first avoids publishing without reasoning if the comment call fails.
 
-Live authenticated HTTP behavior remains untested. No open tournament question was retrieved for testing. The fixture wrapper has an extra `fixture_only` flag and negative IDs to identify synthetic data.
+## Checks on 2026-12-23
 
-The rules snapshot provided by the operator requires one attempt, automated submission and private reasoning. Failures and ambiguous HTTP responses remain recorded without automatic retry. Account creation and the participant form remain human prerequisites.
+Authenticated reads returned nine open questions in the unscored testing area.
+For [closed post 46820](https://www.metaculus.com/questions/46820/), the bot's
+latest forecast for question 47078 had 201 CDF points. The listing outage tests
+use synthetic questions and mocked writes. No scored question is needed to run
+those tests.
+
+The [FutureEval rules](https://www.metaculus.com/notebooks/38928/ai-benchmark-resources/) require automated forecasts and reasoning. MiniBench and Fall receive a single forecast per question. Failed or ambiguous writes remain recorded without automatic retry. Account creation and the participant form remain human prerequisites.
